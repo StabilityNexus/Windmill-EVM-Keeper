@@ -67,6 +67,7 @@ export class KeeperRunner {
     this.strategy = strategy;
     this.logger = logger;
 
+    this.isReady = false;
     this.stopped = false;
     this.consecutiveFailures = 0;
     this.startedAt = null;
@@ -78,6 +79,7 @@ export class KeeperRunner {
   async start() {
     this.startedAt = new Date().toISOString();
     await this.logStartup();
+    this.isReady = true;
 
     if (this.config.once) {
       await this.runCycle();
@@ -268,7 +270,7 @@ export class KeeperRunner {
       startedAt: this.startedAt,
       stopped: this.stopped,
       uptimeSeconds,
-      isHealthy: !this.stopped && this.consecutiveFailures < 3 && !hasCompleteWorkItemFailure,
+      isHealthy: this.isReady && !this.stopped && this.consecutiveFailures < 3 && !hasCompleteWorkItemFailure,
       consecutiveFailures: this.consecutiveFailures,
       lastError: this.lastError,
       lastCycle: this.lastCycle
@@ -281,6 +283,7 @@ export class KeeperRunner {
     }
 
     this.stopped = true;
+    this.isReady = false;
     this.logger.warn("Stopping keeper", { reason });
   }
 

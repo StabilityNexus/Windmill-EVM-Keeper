@@ -141,3 +141,48 @@ test("getStatus reports an unhealthy cycle when every work item fails", async ()
   assert.equal(runner.getStatus().isHealthy, false);
   assert.equal(runner.getStatus().lastCycle.failed, 1);
 });
+
+test("getStatus is unhealthy before startup completes and healthy after startup", async () => {
+  let resolveNetwork;
+  const deferredNetwork = new Promise((resolve) => {
+    resolveNetwork = resolve;
+  });
+
+  const strategy = {
+    name: "startup-health-test",
+    requiresSigner: false,
+    requiresContract: false,
+    abi: [],
+    async getWorkItems() {
+      return [];
+    },
+    async executeWorkItem() {
+      return null;
+    }
+  };
+
+  const provider = {
+    getNetwork() {
+      return deferredNetwork;
+    }
+  };
+
+  const runner = new KeeperRunner({
+    config: createBaseConfig({ expectedChainId: 1n }),
+    provider,
+    signer: null,
+    contract: null,
+    strategy,
+    logger: createLogger()
+  });
+
+  const startPromise = runner.start();
+
+  await Promise.resolve();
+  assert.equal(runner.getStatus().isHealthy, false);
+
+  resolveNetwork({ chainId: 1n });
+  await startPromise;
+
+  assert.equal(runner.getStatus().isHealthy, true);
+});
