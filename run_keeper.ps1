@@ -31,27 +31,21 @@ if (-not (Test-Path $NodeModules)) {
     Write-Host "[2/3] Dependencies already installed." -ForegroundColor Green
 }
 
-# 3. Check config variables
-$EnvContent = Get-Content $EnvFile
-$HasPk = $EnvContent | Select-String -Pattern "PRIVATE_KEY=0x"
-$HasContract = $EnvContent | Select-String -Pattern "CONTRACT_ADDRESS=0x"
-
-if (-not $HasPk -or -not $HasContract) {
-    Write-Host "[3/3] CONFIGURATION REQUIREMENT ALERT:" -ForegroundColor Red
-    Write-Host "Please edit this file: $EnvFile" -ForegroundColor Yellow
-    Write-Host "Ensure the following values are set:" -ForegroundColor Yellow
-    Write-Host "  - RPC_URL= (E.g. your Sepolia/Base RPC)" -ForegroundColor Yellow
-    Write-Host "  - PRIVATE_KEY= (Your keeper wallet private key starting with 0x)" -ForegroundColor Yellow
-    Write-Host "  - CONTRACT_ADDRESS= (The deployed WindmillExchange address)" -ForegroundColor Yellow
-    Write-Host "================================================================" -ForegroundColor Yellow
-    Read-Host "Press ENTER to continue or exit and run again once configured"
-} else {
-    Write-Host "[3/3] Config variables are configured." -ForegroundColor Green
-}
-
-# 4. Launch Keeper
-Write-Host "Starting the keeper runner loop..." -ForegroundColor Yellow
 Push-Location $KeeperDir
-node src/index.js
-Pop-Location
+try {
+    # 3. Validate the same environment the keeper will load.
+    node src/validate-launch-config.js
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "Check $EnvFile and any environment overrides, then run the keeper again." -ForegroundColor Yellow
+        exit $LASTEXITCODE
+    }
 
+    Write-Host "[3/3] Config variables are valid." -ForegroundColor Green
+
+    # 4. Launch Keeper
+    Write-Host "Starting the keeper runner loop..." -ForegroundColor Yellow
+    node src/index.js
+    exit $LASTEXITCODE
+} finally {
+    Pop-Location
+}
