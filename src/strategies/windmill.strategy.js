@@ -1,4 +1,5 @@
 import { ethers } from "ethers";
+import { parseDeployBlock } from "../config.js";
 
 const WINDMILL_EXCHANGE_ABI = [
   "function paused() view returns (bool)",
@@ -225,18 +226,10 @@ export function createWindmillStrategy() {
         return [];
       }
 
+      const deployBlock = parseDeployBlock(process.env.DEPLOY_BLOCK);
+
       // Discover pairs from events safely
-      let deployBlock = 0;
-      if (process.env.DEPLOY_BLOCK !== undefined && process.env.DEPLOY_BLOCK !== "") {
-        const deployBlockStr = process.env.DEPLOY_BLOCK.trim();
-        if (!/^\d+$/.test(deployBlockStr)) {
-          throw new Error(`Invalid DEPLOY_BLOCK: "${process.env.DEPLOY_BLOCK}". Must be a valid non-negative block number.`);
-        }
-        deployBlock = parseInt(deployBlockStr, 10);
-      }
-
       try {
-
         const currentBlock = await provider.getBlockNumber();
         const startBlock = lastScannedBlock !== null ? lastScannedBlock + 1 : deployBlock;
 
