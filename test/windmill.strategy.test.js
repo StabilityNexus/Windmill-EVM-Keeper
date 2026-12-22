@@ -20,6 +20,7 @@ test("Windmill Strategy - DEPLOY_BLOCK validation", async (t) => {
       OrderCreated() { return "OrderCreatedFilter"; }
     },
     async queryFilter() { return []; },
+    async totalOrders() { return 500n; },
     async getOrdersByPair() { return []; }
   };
   const provider = {
@@ -76,6 +77,7 @@ test("Windmill Strategy - Rolling event scan window tracking", async (t) => {
       queryFilterCalls.push({ start, end });
       return [];
     },
+    async totalOrders() { return 500n; },
     async getOrdersByPair() { return []; }
   };
 
@@ -156,6 +158,7 @@ test("Windmill Strategy - tracks pending settlements and skips them in getWorkIt
       OrderCreated() { return "filter"; }
     },
     async queryFilter() { return []; },
+    async totalOrders() { return 500n; },
     async getOrdersByPair() { return [101n, 102n]; },
     async getOrder(id) {
       getOrderCalls.push(id);
@@ -219,6 +222,7 @@ test("Windmill Strategy - retains pending reservations on nonterminal receipt er
     async paused() { return false; },
     filters: { OrderCreated() { return "filter"; } },
     async queryFilter() { return []; },
+    async totalOrders() { return 500n; },
     async getOrdersByPair() { return [201n]; },
     async getOrder(id) {
       getOrderCalls.push(id);
@@ -273,6 +277,7 @@ test("Windmill Strategy - stops background settlement monitor cleanly when strat
     async paused() { return false; },
     filters: { OrderCreated() { return "filter"; } },
     async queryFilter() { return []; },
+    async totalOrders() { return 500n; },
     async getOrdersByPair() { return [301n]; },
     async getOrder(id) { return { id, active: true, expiry: 0n }; },
     async matchOrders() { return mockTx; }
@@ -338,6 +343,7 @@ test("Windmill Strategy - passes pollIntervalMs as timeout to tx.wait and handle
     async paused() { return false; },
     filters: { OrderCreated() { return "filter"; } },
     async queryFilter() { return []; },
+    async totalOrders() { return 500n; },
     async getOrdersByPair() { return [401n]; },
     async getOrder(id) { return { id, active: true, expiry: 0n }; },
     async matchOrders() { return mockTx; }
@@ -373,4 +379,28 @@ test("Windmill Strategy - passes pollIntervalMs as timeout to tx.wait and handle
     false,
     "TIMEOUT error should be handled cleanly without logging transient error debug messages"
   );
+});
+
+test("Windmill Strategy - keeps paging past short and empty pages", async (t) => {
+  const strategy = createWindmillStrategy();
+  t.after(() => strategy.stop());
+  const logger = { info() {}, warn() {}, debug() {}, error() {} };
+  const provider = { async getBlockNumber() { return 100; } };
+  const pages = { 0: [1n], 500: [], 1000: [1001n] };
+  const fetched = new Set();
+  const contract = {
+    async paused() { return false; },
+    filters: { OrderCreated() { return "filter"; } },
+    async queryFilter() { return []; },
+    async totalOrders() { return 1001n; },
+    async getOrdersByPair(_a, _b, cursor) { return pages[cursor] ?? []; },
+    async getOrder(id) {
+      fetched.add(id);
+      return { id, active: false, expiry: 0n };
+    }
+  };
+
+  await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+
+  assert.deepEqual([...fetched], [1n, 1001n]);
 });
