@@ -404,3 +404,21 @@ test("Windmill Strategy - keeps paging past short and empty pages", async (t) =>
 
   assert.deepEqual([...fetched], [1n, 1001n]);
 });
+
+test("Windmill Strategy - fails the cycle when totalOrders() cannot be read", async (t) => {
+  const strategy = createWindmillStrategy();
+  t.after(() => strategy.stop());
+  const provider = { async getBlockNumber() { return 100; } };
+  const contract = {
+    async paused() { return false; },
+    filters: { OrderCreated() { return "filter"; } },
+    async queryFilter() { return []; },
+    async totalOrders() { throw new Error("rpc down"); },
+    async getOrdersByPair() { return []; }
+  };
+
+  await assert.rejects(
+    () => strategy.getWorkItems({ now: 1000, provider, contract, logger: createMockLogger() }),
+    /rpc down/
+  );
+});

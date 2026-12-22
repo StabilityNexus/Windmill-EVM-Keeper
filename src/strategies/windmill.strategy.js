@@ -263,6 +263,10 @@ export function createWindmillStrategy() {
         logger.warn(`Event scanning warning: ${err?.message || err}`);
       }
 
+      // Upper bound for paging: never lower than the number of slots in a pair.
+      // Read outside the per-pair try/catch so a failure fails the cycle instead of looking idle.
+      const totalOrders = Number(await contract.totalOrders());
+
       const matchedBuyIds = new Set();
       const matchedSellIds = new Set();
 
@@ -272,9 +276,7 @@ export function createWindmillStrategy() {
           const orderIds = [];
           const limit = 500;
           // Closed orders are skipped, so a short page does not mean the last page.
-          // totalOrders() is never lower than the number of slots in a pair.
-          const total = Number(await contract.totalOrders());
-          for (let cursor = 0; cursor < total; cursor += limit) {
+          for (let cursor = 0; cursor < totalOrders; cursor += limit) {
             const page = await contract.getOrdersByPair(pair.token0, pair.token1, cursor, limit);
             orderIds.push(...page);
           }
