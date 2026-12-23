@@ -374,3 +374,461 @@ test("Windmill Strategy - passes pollIntervalMs as timeout to tx.wait and handle
     "TIMEOUT error should be handled cleanly without logging transient error debug messages"
   );
 });
+
+test("Windmill Strategy - returns empty array and skips scanning when exchange is paused", async () => {
+  const strategy = createWindmillStrategy();
+  const warnLogs = [];
+  const logger = {
+    ...createMockLogger(),
+    warn(msg) {
+      warnLogs.push(msg);
+    }
+  };
+
+  let blockNumberCalled = false;
+  let queryFilterCalled = false;
+  let getOrdersByPairCalled = false;
+
+  const provider = {
+    async getBlockNumber() {
+      blockNumberCalled = true;
+      return 100;
+    }
+  };
+
+  const contract = {
+    async paused() { return true; },
+    filters: { OrderCreated() { return "filter"; } },
+    async queryFilter() {
+      queryFilterCalled = true;
+      return [];
+    },
+    async getOrdersByPair() {
+      getOrdersByPairCalled = true;
+      return [];
+    }
+  };
+
+  const items = await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.deepEqual(items, []);
+  assert.equal(blockNumberCalled, false);
+  assert.equal(queryFilterCalled, false);
+  assert.equal(getOrdersByPairCalled, false);
+  assert(warnLogs.some((msg) => msg.includes("Exchange is paused")));
+});
+
+test("Windmill Strategy - discovers new pairs from OrderCreated events and matches eligible orders", async (t) => {
+  const strategy = createWindmillStrategy();
+  const logger = createMockLogger();
+
+  const originalDeployBlock = process.env.DEPLOY_BLOCK;
+  process.env.DEPLOY_BLOCK = "100";
+  t.after(() => {
+    if (originalDeployBlock === undefined) {
+      delete process.env.DEPLOY_BLOCK;
+    } else {
+      process.env.DEPLOY_BLOCK = originalDeployBlock;
+    }
+  });
+
+  const tokenA = "0x1111111111111111111111111111111111111111";
+  const tokenB = "0x2222222222222222222222222222222222222222";
+
+  const orders = new Map([
+    [1n, {
+      id: 1n,
+      maker: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      isBuy: true,
+      active: true,
+      tokenIn: tokenB,
+      tokenOut: tokenA,
+      amountIn: 1000n,
+      remainingIn: 1000n,
+      startPrice: 110n,
+      slope: 0n,
+      minPrice: 90n,
+      maxPrice: 120n,
+      createdAt: 500n,
+      expiry: 0n
+    }],
+    [2n, {
+      id: 2n,
+      maker: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      isBuy: false,
+      active: true,
+      tokenIn: tokenA,
+      tokenOut: tokenB,
+      amountIn: 1000n,
+      remainingIn: 1000n,
+      startPrice: 100n,
+      slope: 0n,
+      minPrice: 90n,
+      maxPrice: 120n,
+      createdAt: 500n,
+      expiry: 2000n
+    }]
+  ]);
+
+  const prices = new Map([
+    [1n, 110n],
+    [2n, 100n]
+  ]);
+
+  const provider = {
+    async getBlockNumber() { return 120; }
+  };
+
+  const contract = {
+    async paused() { return false; },
+    filters: { OrderCreated() { return "filter"; } },
+    async queryFilter() {
+      return [{ args: { tokenIn: tokenB, tokenOut: tokenA } }];
+    },
+    async getOrdersByPair(t0, t1) {
+      if (t0.toLowerCase() === tokenA && t1.toLowerCase() === tokenB) {
+        return [1n, 2n];
+      }
+      return [];
+    },
+    async getOrder(id) {
+      return orders.get(id);
+    },
+    async currentPrice(id) {
+      return prices.get(id);
+    }
+  };
+
+  const matches = await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].buy.id, 1n);
+  assert.equal(matches[0].sell.id, 2n);
+  assert.equal(strategy.describeWorkItem(matches[0]), "buyId=1, sellId=2");
+});
+
+test("Windmill Strategy - filters out inactive and expired orders", async () => {
+  const strategy = createWindmillStrategy();
+  const logger = createMockLogger();
+
+  const targetToken0 = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
+  const targetToken1 = "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512";
+  const priceCalls = [];
+
+  const orders = new Map([
+    [10n, { id: 10n, active: false, expiry: 0n, isBuy: true, tokenIn: targetToken1, tokenOut: targetToken0 }],
+    [11n, { id: 11n, active: true, expiry: 999n, isBuy: true, tokenIn: targetToken1, tokenOut: targetToken0 }],
+    [12n, { id: 12n, active: true, expiry: 1000n, isBuy: true, tokenIn: targetToken1, tokenOut: targetToken0 }]
+  ]);
+
+  const provider = {
+    async getBlockNumber() { return 100; }
+  };
+
+  const contract = {
+    async paused() { return false; },
+    filters: { OrderCreated() { return "filter"; } },
+    async queryFilter() { return []; },
+    async getOrdersByPair(t0) {
+      return t0.toLowerCase() === targetToken0 ? [10n, 11n, 12n] : [];
+    },
+    async getOrder(id) {
+      return orders.get(id);
+    },
+    async currentPrice(id) {
+      priceCalls.push(id);
+      return 100n;
+    }
+  };
+
+  const matches = await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.deepEqual(matches, []);
+  assert.deepEqual(priceCalls, [12n]);
+});
+
+test("Windmill Strategy - sorts buys descending and sells ascending by price and matches each order once", async () => {
+  const strategy = createWindmillStrategy();
+  const logger = createMockLogger();
+
+  const token0 = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
+  const token1 = "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512";
+
+  const orders = new Map([
+    [1n, { id: 1n, maker: "0x1", isBuy: true, active: true, expiry: 0n, tokenIn: token1, tokenOut: token0 }],
+    [2n, { id: 2n, maker: "0x2", isBuy: true, active: true, expiry: 0n, tokenIn: token1, tokenOut: token0 }],
+    [3n, { id: 3n, maker: "0x3", isBuy: true, active: true, expiry: 0n, tokenIn: token1, tokenOut: token0 }],
+    [4n, { id: 4n, maker: "0x4", isBuy: false, active: true, expiry: 0n, tokenIn: token0, tokenOut: token1 }],
+    [5n, { id: 5n, maker: "0x5", isBuy: false, active: true, expiry: 0n, tokenIn: token0, tokenOut: token1 }]
+  ]);
+
+  const prices = new Map([
+    [1n, 90n],
+    [2n, 120n],
+    [3n, 105n],
+    [4n, 110n],
+    [5n, 95n]
+  ]);
+
+  const provider = {
+    async getBlockNumber() { return 100; }
+  };
+
+  const contract = {
+    async paused() { return false; },
+    filters: { OrderCreated() { return "filter"; } },
+    async queryFilter() { return []; },
+    async getOrdersByPair(t0) {
+      return t0.toLowerCase() === token0 ? [1n, 2n, 3n, 4n, 5n] : [];
+    },
+    async getOrder(id) {
+      return orders.get(id);
+    },
+    async currentPrice(id) {
+      return prices.get(id);
+    }
+  };
+
+  const matches = await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].buy.id, 2n);
+  assert.equal(matches[0].sell.id, 5n);
+});
+
+test("Windmill Strategy - prevents self-matching and mismatched token directions", async () => {
+  const strategy = createWindmillStrategy();
+  const infoLogs = [];
+  const logger = {
+    ...createMockLogger(),
+    info(msg) {
+      infoLogs.push(msg);
+    }
+  };
+
+  const token0 = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
+  const token1 = "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512";
+
+  const orders = new Map([
+    // Self-match pair (same maker, different casing)
+    [10n, { id: 10n, maker: "0xAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa", isBuy: true, active: true, expiry: 0n, tokenIn: token1, tokenOut: token0 }],
+    [11n, { id: 11n, maker: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", isBuy: false, active: true, expiry: 0n, tokenIn: token0, tokenOut: token1 }],
+    // Mismatched token direction (sell has same tokenIn/tokenOut as buy)
+    [12n, { id: 12n, maker: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", isBuy: false, active: true, expiry: 0n, tokenIn: token1, tokenOut: token0 }]
+  ]);
+
+  const prices = new Map([
+    [10n, 120n],
+    [11n, 100n],
+    [12n, 90n]
+  ]);
+
+  const provider = {
+    async getBlockNumber() { return 100; }
+  };
+
+  const contract = {
+    async paused() { return false; },
+    filters: { OrderCreated() { return "filter"; } },
+    async queryFilter() { return []; },
+    async getOrdersByPair(t0) {
+      return t0.toLowerCase() === token0 ? [10n, 11n, 12n] : [];
+    },
+    async getOrder(id) {
+      return orders.get(id);
+    },
+    async currentPrice(id) {
+      return prices.get(id);
+    }
+  };
+
+  const matches = await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.deepEqual(matches, []);
+  assert(infoLogs.some((msg) => msg.includes("SelfMatch prevented")));
+});
+
+test("Windmill Strategy - paginates getOrdersByPair when page reaches limit", async () => {
+  const strategy = createWindmillStrategy();
+  const logger = createMockLogger();
+
+  const token0 = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
+  const cursors = [];
+  const fetchedOrderIds = [];
+
+  const firstPage = Array.from({ length: 500 }, (_, i) => BigInt(i + 1));
+
+  const provider = {
+    async getBlockNumber() { return 100; }
+  };
+
+  const contract = {
+    async paused() { return false; },
+    filters: { OrderCreated() { return "filter"; } },
+    async queryFilter() { return []; },
+    async getOrdersByPair(t0, _t1, cursor, limit) {
+      if (t0.toLowerCase() !== token0) return [];
+      cursors.push({ cursor, limit });
+      return cursor === 0 ? firstPage : [501n];
+    },
+    async getOrder(id) {
+      fetchedOrderIds.push(id);
+      return { id, active: false, expiry: 0n };
+    }
+  };
+
+  await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.deepEqual(cursors, [
+    { cursor: 0, limit: 500 },
+    { cursor: 500, limit: 500 }
+  ]);
+  assert.deepEqual(
+    [...fetchedOrderIds].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    Array.from({ length: 501 }, (_, i) => BigInt(i + 1))
+  );
+});
+
+test("Windmill Strategy - handles RPC errors gracefully during scan, fetch, price, and pair processing", async () => {
+  const strategy = createWindmillStrategy();
+  const warnLogs = [];
+  const errorLogs = [];
+  const logger = {
+    ...createMockLogger(),
+    warn(msg) {
+      warnLogs.push(msg);
+    },
+    error(msg) {
+      errorLogs.push(msg);
+    }
+  };
+
+  const token0A = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
+  const token0B = "0x0165878a594ca255338adfa4d48449f69242eb8f";
+  const token1B = "0xa513e6e4b8f2a923d98304ec87f64353c4d5c853";
+
+  const provider = {
+    async getBlockNumber() {
+      throw new Error("RPC block lookup failed");
+    }
+  };
+
+  const contract = {
+    async paused() { return false; },
+    filters: { OrderCreated() { return "filter"; } },
+    async queryFilter() { return []; },
+    async getOrdersByPair(t0) {
+      if (t0.toLowerCase() === token0A) {
+        throw new Error("pair RPC error");
+      }
+      if (t0.toLowerCase() === token0B) {
+        return [1n, 2n, 3n, 4n];
+      }
+      return [];
+    },
+    async getOrder(id) {
+      if (id === 1n) {
+        throw new Error("getOrder failed");
+      }
+      if (id === 2n) {
+        return { id: 2n, maker: "0x1", isBuy: true, active: true, expiry: 0n, tokenIn: token1B, tokenOut: token0B };
+      }
+      if (id === 3n) {
+        return { id: 3n, maker: "0x2", isBuy: true, active: true, expiry: 0n, tokenIn: token1B, tokenOut: token0B };
+      }
+      return { id: 4n, maker: "0x3", isBuy: false, active: true, expiry: 0n, tokenIn: token0B, tokenOut: token1B };
+    },
+    async currentPrice(id) {
+      if (id === 2n) {
+        throw new Error("currentPrice failed");
+      }
+      return id === 3n ? 110n : 100n;
+    }
+  };
+
+  const matches = await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].buy.id, 3n);
+  assert.equal(matches[0].sell.id, 4n);
+  assert(warnLogs.some((msg) => msg.includes("Event scanning warning")));
+  assert(errorLogs.some((msg) => msg.includes("Error processing pair")));
+  assert(errorLogs.some((msg) => msg.includes("Failed to fetch current price for order 2")));
+});
+
+test("Windmill Strategy - clears pending reservation when match tx reverts on-chain", async (t) => {
+  const strategy = createWindmillStrategy();
+  t.after(() => strategy.stop());
+
+  let resolveRevertedLog;
+  const revertedLogged = new Promise((resolve) => {
+    resolveRevertedLog = resolve;
+  });
+  const logger = {
+    ...createMockLogger(),
+    debug(msg) {
+      if (typeof msg === "string" && msg.includes("reverted on-chain")) {
+        resolveRevertedLog();
+      }
+    }
+  };
+
+  let resolveWaitStarted;
+  const waitStarted = new Promise((resolve) => {
+    resolveWaitStarted = resolve;
+  });
+  let rejectWait;
+  let waitCalls = 0;
+
+  const mockTx = {
+    hash: "0xrevert123",
+    wait() {
+      waitCalls += 1;
+      resolveWaitStarted();
+      return new Promise((_, reject) => {
+        rejectWait = reject;
+      });
+    }
+  };
+
+  const provider = {
+    async getBlockNumber() { return 100; },
+    async getTransactionReceipt() { return null; }
+  };
+
+  const getOrderCalls = [];
+  const contract = {
+    async paused() { return false; },
+    filters: { OrderCreated() { return "filter"; } },
+    async queryFilter() { return []; },
+    async getOrdersByPair() { return [601n, 602n]; },
+    async getOrder(id) {
+      getOrderCalls.push(id);
+      return { id, active: false, expiry: 0n };
+    },
+    async matchOrders() { return mockTx; }
+  };
+
+  await strategy.executeWorkItem({
+    item: { buy: { id: 601n }, sell: { id: 602n } },
+    contract,
+    logger,
+    provider,
+    pollIntervalMs: 5000,
+    maxAttempts: 5
+  });
+
+  await waitStarted;
+
+  // While tx.wait() is still pending, both buy and sell reservations must be held
+  await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.equal(getOrderCalls.includes(601n), false, "Buy order 601n should remain reserved while pending");
+  assert.equal(getOrderCalls.includes(602n), false, "Sell order 602n should remain reserved while pending");
+
+  // Reject tx.wait() with a terminal on-chain revert receipt
+  const revertErr = new Error("transaction execution reverted");
+  revertErr.receipt = { status: 0, blockNumber: 123 };
+  rejectWait(revertErr);
+
+  await revertedLogged;
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(waitCalls, 1, "Revert receipt should stop polling immediately without retry exhaustion");
+  getOrderCalls.length = 0;
+  await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.equal(getOrderCalls.includes(601n), true, "Buy reservation should be cleared after on-chain revert receipt");
+  assert.equal(getOrderCalls.includes(602n), true, "Sell reservation should be cleared after on-chain revert receipt");
+});
