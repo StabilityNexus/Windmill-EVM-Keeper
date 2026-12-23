@@ -423,8 +423,12 @@ test("Windmill Strategy - discovers new pairs from OrderCreated events and match
 
   const originalDeployBlock = process.env.DEPLOY_BLOCK;
   process.env.DEPLOY_BLOCK = "100";
-  t.afterEach(() => {
-    process.env.DEPLOY_BLOCK = originalDeployBlock;
+  t.after(() => {
+    if (originalDeployBlock === undefined) {
+      delete process.env.DEPLOY_BLOCK;
+    } else {
+      process.env.DEPLOY_BLOCK = originalDeployBlock;
+    }
   });
 
   const tokenA = "0x1111111111111111111111111111111111111111";
@@ -673,8 +677,10 @@ test("Windmill Strategy - paginates getOrdersByPair when page reaches limit", as
     { cursor: 0, limit: 500 },
     { cursor: 500, limit: 500 }
   ]);
-  assert.equal(fetchedOrderIds.length, 501);
-  assert(fetchedOrderIds.includes(501n));
+  assert.deepEqual(
+    [...fetchedOrderIds].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    Array.from({ length: 501 }, (_, i) => BigInt(i + 1))
+  );
 });
 
 test("Windmill Strategy - handles RPC errors gracefully during scan, fetch, price, and pair processing", async () => {
@@ -743,16 +749,38 @@ test("Windmill Strategy - handles RPC errors gracefully during scan, fetch, pric
   assert(errorLogs.some((msg) => msg.includes("Failed to fetch current price for order 2")));
 });
 
-test("Windmill Strategy - clears pending reservation when match tx reverts on-chain", async () => {
+test("Windmill Strategy - clears pending reservation when match tx reverts on-chain", async (t) => {
   const strategy = createWindmillStrategy();
-  const logger = createMockLogger();
+  t.after(() => strategy.stop());
+
+  let resolveRevertedLog;
+  const revertedLogged = new Promise((resolve) => {
+    resolveRevertedLog = resolve;
+  });
+  const logger = {
+    ...createMockLogger(),
+    debug(msg) {
+      if (typeof msg === "string" && msg.includes("reverted on-chain")) {
+        resolveRevertedLog();
+      }
+    }
+  };
+
+  let resolveWaitStarted;
+  const waitStarted = new Promise((resolve) => {
+    resolveWaitStarted = resolve;
+  });
+  let rejectWait;
+  let waitCalls = 0;
 
   const mockTx = {
     hash: "0xrevert123",
-    async wait() {
-      const err = new Error("transaction execution reverted");
-      err.receipt = { status: 0, blockNumber: 123 };
-      throw err;
+    wait() {
+      waitCalls += 1;
+      resolveWaitStarted();
+      return new Promise((_, reject) => {
+        rejectWait = reject;
+      });
     }
   };
 
@@ -766,7 +794,7 @@ test("Windmill Strategy - clears pending reservation when match tx reverts on-ch
     async paused() { return false; },
     filters: { OrderCreated() { return "filter"; } },
     async queryFilter() { return []; },
-    async getOrdersByPair() { return [601n]; },
+    async getOrdersByPair() { return [601n, 602n]; },
     async getOrder(id) {
       getOrderCalls.push(id);
       return { id, active: false, expiry: 0n };
@@ -779,12 +807,28 @@ test("Windmill Strategy - clears pending reservation when match tx reverts on-ch
     contract,
     logger,
     provider,
-    pollIntervalMs: 10,
-    maxAttempts: 2
+    pollIntervalMs: 5000,
+    maxAttempts: 5
   });
 
-  await new Promise((resolve) => setTimeout(resolve, 40));
+  await waitStarted;
 
+  // While tx.wait() is still pending, both buy and sell reservations must be held
   await strategy.getWorkItems({ now: 1000, provider, contract, logger });
-  assert.equal(getOrderCalls.includes(601n), true, "Reservation should be cleared after on-chain revert receipt");
+  assert.equal(getOrderCalls.includes(601n), false, "Buy order 601n should remain reserved while pending");
+  assert.equal(getOrderCalls.includes(602n), false, "Sell order 602n should remain reserved while pending");
+
+  // Reject tx.wait() with a terminal on-chain revert receipt
+  const revertErr = new Error("transaction execution reverted");
+  revertErr.receipt = { status: 0, blockNumber: 123 };
+  rejectWait(revertErr);
+
+  await revertedLogged;
+  await new Promise((resolve) => setImmediate(resolve));
+
+  assert.equal(waitCalls, 1, "Revert receipt should stop polling immediately without retry exhaustion");
+  getOrderCalls.length = 0;
+  await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.equal(getOrderCalls.includes(601n), true, "Buy reservation should be cleared after on-chain revert receipt");
+  assert.equal(getOrderCalls.includes(602n), true, "Sell reservation should be cleared after on-chain revert receipt");
 });
