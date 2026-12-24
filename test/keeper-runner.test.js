@@ -188,6 +188,38 @@ test("getStatus is unhealthy before startup completes and healthy after startup"
   assert.equal(runner.getStatus().isHealthy, true);
 });
 
+test("stop() ends the wait between cycles", { timeout: 2000 }, async () => {
+  let markCycleDone;
+  const cycleDone = new Promise((resolve) => {
+    markCycleDone = resolve;
+  });
+
+  const runner = new KeeperRunner({
+    config: createBaseConfig({ once: false, intervalMs: 10_000 }),
+    provider: createProvider(),
+    signer: null,
+    contract: null,
+    strategy: {
+      name: "stop-test",
+      async getWorkItems() {
+        markCycleDone();
+        return [];
+      }
+    },
+    logger: createLogger()
+  });
+
+  const running = runner.start();
+  await cycleDone;
+  // Let the runner reach the wait before stopping it.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  runner.stop("SIGINT");
+  await running;
+
+  assert.equal(runner.stopped, true);
+  assert.equal(runner.lastError, null);
+});
+
 test("RecoverableNonceManager preserves address and recovers nonce after pre-broadcast failure", async () => {
   let pendingCount = 10;
   const mockProvider = {

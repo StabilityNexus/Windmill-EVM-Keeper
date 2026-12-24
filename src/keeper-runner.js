@@ -69,6 +69,7 @@ export class KeeperRunner {
 
     this.isReady = false;
     this.stopped = false;
+    this.stopController = new AbortController();
     this.consecutiveFailures = 0;
     this.startedAt = null;
     this.chainId = null;
@@ -103,7 +104,22 @@ export class KeeperRunner {
       const elapsedMs = Date.now() - cycleStart;
       const waitMs = Math.max(0, this.config.intervalMs - elapsedMs);
       if (!this.stopped && waitMs > 0) {
-        await sleep(waitMs);
+        await this.waitForNextCycle(waitMs);
+      }
+    }
+  }
+
+  /**
+   * Waits between cycles, returning early when stop() is called.
+   *
+   * @param {number} waitMs
+   */
+  async waitForNextCycle(waitMs) {
+    try {
+      await sleep(waitMs, undefined, { signal: this.stopController.signal });
+    } catch (error) {
+      if (error?.name !== "AbortError") {
+        throw error;
       }
     }
   }
@@ -284,6 +300,7 @@ export class KeeperRunner {
 
     this.stopped = true;
     this.isReady = false;
+    this.stopController.abort();
     this.logger.warn("Stopping keeper", { reason });
     if (typeof this.strategy?.stop === "function") {
       try {
