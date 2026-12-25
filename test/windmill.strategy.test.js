@@ -20,7 +20,7 @@ test("Windmill Strategy - DEPLOY_BLOCK validation", async (t) => {
       OrderCreated() { return "OrderCreatedFilter"; }
     },
     async queryFilter() { return []; },
-    async totalOrders() { return 500n; },
+    async getPairSlotCount() { return 500n; },
     async getOrdersByPair() { return []; }
   };
   const provider = {
@@ -77,7 +77,7 @@ test("Windmill Strategy - Rolling event scan window tracking", async (t) => {
       queryFilterCalls.push({ start, end });
       return [];
     },
-    async totalOrders() { return 500n; },
+    async getPairSlotCount() { return 500n; },
     async getOrdersByPair() { return []; }
   };
 
@@ -158,7 +158,7 @@ test("Windmill Strategy - tracks pending settlements and skips them in getWorkIt
       OrderCreated() { return "filter"; }
     },
     async queryFilter() { return []; },
-    async totalOrders() { return 500n; },
+    async getPairSlotCount() { return 500n; },
     async getOrdersByPair() { return [101n, 102n]; },
     async getOrder(id) {
       getOrderCalls.push(id);
@@ -222,7 +222,7 @@ test("Windmill Strategy - retains pending reservations on nonterminal receipt er
     async paused() { return false; },
     filters: { OrderCreated() { return "filter"; } },
     async queryFilter() { return []; },
-    async totalOrders() { return 500n; },
+    async getPairSlotCount() { return 500n; },
     async getOrdersByPair() { return [201n]; },
     async getOrder(id) {
       getOrderCalls.push(id);
@@ -277,7 +277,7 @@ test("Windmill Strategy - stops background settlement monitor cleanly when strat
     async paused() { return false; },
     filters: { OrderCreated() { return "filter"; } },
     async queryFilter() { return []; },
-    async totalOrders() { return 500n; },
+    async getPairSlotCount() { return 500n; },
     async getOrdersByPair() { return [301n]; },
     async getOrder(id) { return { id, active: true, expiry: 0n }; },
     async matchOrders() { return mockTx; }
@@ -343,7 +343,7 @@ test("Windmill Strategy - passes pollIntervalMs as timeout to tx.wait and handle
     async paused() { return false; },
     filters: { OrderCreated() { return "filter"; } },
     async queryFilter() { return []; },
-    async totalOrders() { return 500n; },
+    async getPairSlotCount() { return 500n; },
     async getOrdersByPair() { return [401n]; },
     async getOrder(id) { return { id, active: true, expiry: 0n }; },
     async matchOrders() { return mockTx; }
@@ -392,7 +392,7 @@ test("Windmill Strategy - keeps paging past short and empty pages", async (t) =>
     async paused() { return false; },
     filters: { OrderCreated() { return "filter"; } },
     async queryFilter() { return []; },
-    async totalOrders() { return 1001n; },
+    async getPairSlotCount() { return 1001n; },
     async getOrdersByPair(_a, _b, cursor) { return pages[cursor] ?? []; },
     async getOrder(id) {
       fetched.add(id);
@@ -405,7 +405,7 @@ test("Windmill Strategy - keeps paging past short and empty pages", async (t) =>
   assert.deepEqual([...fetched], [1n, 1001n]);
 });
 
-test("Windmill Strategy - fails the cycle when totalOrders() cannot be read", async (t) => {
+test("Windmill Strategy - fails the cycle when getPairSlotCount() cannot be read", async (t) => {
   const strategy = createWindmillStrategy();
   t.after(() => strategy.stop());
   const provider = { async getBlockNumber() { return 100; } };
@@ -413,7 +413,7 @@ test("Windmill Strategy - fails the cycle when totalOrders() cannot be read", as
     async paused() { return false; },
     filters: { OrderCreated() { return "filter"; } },
     async queryFilter() { return []; },
-    async totalOrders() { throw new Error("rpc down"); },
+    async getPairSlotCount() { throw new Error("rpc down"); },
     async getOrdersByPair() { return []; }
   };
 
