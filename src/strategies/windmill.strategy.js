@@ -3,6 +3,7 @@ import { ethers } from "ethers";
 const WINDMILL_EXCHANGE_ABI = [
   "function paused() view returns (bool)",
   "function getOrdersByPair(address tokenA, address tokenB, uint256 cursor, uint256 limit) view returns (uint256[])",
+  "function getPairSlotCount(address tokenA, address tokenB) view returns (uint256)",
   "function getOrder(uint256 orderId) view returns (tuple(uint256 id, address maker, bool isBuy, bool active, address tokenIn, address tokenOut, uint256 amountIn, uint256 remainingIn, uint256 startPrice, int256 slope, uint256 minPrice, uint256 maxPrice, uint256 createdAt, uint256 expiry))",
   "function currentPrice(uint256 orderId, uint256 timestamp) view returns (uint256)",
   "function matchOrders(uint256 buyOrderId, uint256 sellOrderId, uint256 deadline)",
@@ -266,16 +267,18 @@ export function createWindmillStrategy() {
       const matchedSellIds = new Set();
 
       for (const [key, pair] of pairsMap.entries()) {
+        // Upper bound for paging: every slot of this pair, including closed orders.
+        // Read outside the try/catch so a failure fails the cycle instead of looking idle.
+        const slotCount = Number(await contract.getPairSlotCount(pair.token0, pair.token1));
+
         try {
           // Fetch active order IDs
           const orderIds = [];
-          let cursor = 0;
           const limit = 500;
-          while (true) {
+          // Closed orders are skipped, so a short page does not mean the last page.
+          for (let cursor = 0; cursor < slotCount; cursor += limit) {
             const page = await contract.getOrdersByPair(pair.token0, pair.token1, cursor, limit);
             orderIds.push(...page);
-            if (page.length < limit) break;
-            cursor += limit;
           }
 
           if (orderIds.length > 0) {
