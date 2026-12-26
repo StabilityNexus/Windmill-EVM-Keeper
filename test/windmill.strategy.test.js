@@ -100,6 +100,242 @@ test("Windmill Strategy - Rolling event scan window tracking", async (t) => {
   assert.equal(queryFilterCalls.length, 2); // No new call to queryFilter
 });
 
+test("Windmill Strategy - uses inclusive scan windows and respects the per-cycle query cap", async (t) => {
+  const logger = createMockLogger();
+  const originalDeployBlock = process.env.DEPLOY_BLOCK;
+  process.env.DEPLOY_BLOCK = "0";
+
+  t.afterEach(() => {
+    process.env.DEPLOY_BLOCK = originalDeployBlock;
+  });
+
+  const queryFilterCalls = [];
+  const contract = {
+    async paused() { return false; },
+    filters: {
+      OrderCreated() { return "OrderCreatedFilter"; }
+    },
+    async queryFilter(filter, start, end) {
+      queryFilterCalls.push({ start, end });
+      return [];
+    },
+    async getOrdersByPair() { return []; }
+  };
+
+  const strategy = createWindmillStrategy();
+  const provider = {
+    async getBlockNumber() { return 5000; }
+  };
+
+  await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.deepEqual(queryFilterCalls, [
+    { start: 0, end: 1999 },
+    { start: 2000, end: 3999 },
+    { start: 4000, end: 5000 }
+  ]);
+
+  await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.equal(queryFilterCalls.length, 3, "same-tip cycle should not rescan blocks");
+
+  const cappedCalls = [];
+  const cappedStrategy = createWindmillStrategy();
+  const cappedContract = {
+    ...contract,
+    async queryFilter(filter, start, end) {
+      cappedCalls.push({ start, end });
+      return [];
+    }
+  };
+  const cappedProvider = {
+    async getBlockNumber() { return 10_000_000; }
+  };
+
+  await cappedStrategy.getWorkItems({
+    now: 1000,
+    provider: cappedProvider,
+    contract: cappedContract,
+    logger
+  });
+  assert.equal(cappedCalls.length, 25);
+  assert.deepEqual(cappedCalls.at(-1), { start: 48_000, end: 49_999 });
+
+  await cappedStrategy.getWorkItems({
+    now: 1000,
+    provider: cappedProvider,
+    contract: cappedContract,
+    logger
+  });
+  assert.equal(cappedCalls.length, 50);
+  assert.deepEqual(cappedCalls[25], { start: 50_000, end: 51_999 });
+});
+
+test("Windmill Strategy - shrinks scan chunks on range errors and persists the learned size", async (t) => {
+  const logger = createMockLogger();
+  const originalDeployBlock = process.env.DEPLOY_BLOCK;
+  process.env.DEPLOY_BLOCK = "0";
+
+  t.afterEach(() => {
+    process.env.DEPLOY_BLOCK = originalDeployBlock;
+  });
+
+  const tokenIn = "0x000000000000000000000000000000000000b001";
+  const tokenOut = "0x000000000000000000000000000000000000a001";
+  const pairKey = [tokenIn.toLowerCase(), tokenOut.toLowerCase()].sort().join("-");
+  const queryFilterCalls = [];
+  const pairQueries = [];
+  const contract = {
+    async paused() { return false; },
+    filters: {
+      OrderCreated() { return "OrderCreatedFilter"; }
+    },
+    async queryFilter(filter, start, end) {
+      queryFilterCalls.push({ start, end });
+      if (end - start + 1 > 200) {
+        throw new Error("range too large");
+      }
+      if (start <= 900 && end >= 900) {
+        return [{ args: { tokenIn, tokenOut } }];
+      }
+      return [];
+    },
+    async getOrdersByPair(firstToken, secondToken) {
+      pairQueries.push(
+        [firstToken.toLowerCase(), secondToken.toLowerCase()].sort().join("-")
+      );
+      return [];
+    }
+  };
+
+  let currentTip = 999;
+  const provider = {
+    async getBlockNumber() { return currentTip; }
+  };
+  const strategy = createWindmillStrategy();
+
+  await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.deepEqual(queryFilterCalls.slice(0, 3), [
+    { start: 0, end: 999 },
+    { start: 0, end: 499 },
+    { start: 0, end: 249 }
+  ]);
+  assert.deepEqual(queryFilterCalls.slice(3), [
+    { start: 0, end: 124 },
+    { start: 125, end: 249 },
+    { start: 250, end: 374 },
+    { start: 375, end: 499 },
+    { start: 500, end: 624 },
+    { start: 625, end: 749 },
+    { start: 750, end: 874 },
+    { start: 875, end: 999 }
+  ]);
+  assert(pairQueries.includes(pairKey), "event in the later window should discover its pair");
+
+  currentTip = 1124;
+  await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.deepEqual(queryFilterCalls[queryFilterCalls.length - 1], { start: 1000, end: 1124 });
+});
+
+test("Windmill Strategy - warns and retries the same block after persistent scan failures", async (t) => {
+  const warnings = [];
+  const logger = {
+    ...createMockLogger(),
+    warn(message) { warnings.push(message); }
+  };
+  const originalDeployBlock = process.env.DEPLOY_BLOCK;
+  process.env.DEPLOY_BLOCK = "0";
+
+  t.afterEach(() => {
+    process.env.DEPLOY_BLOCK = originalDeployBlock;
+  });
+
+  const queryFilterCalls = [];
+  const contract = {
+    async paused() { return false; },
+    filters: {
+      OrderCreated() { return "OrderCreatedFilter"; }
+    },
+    async queryFilter(filter, start, end) {
+      queryFilterCalls.push({ start, end });
+      throw new Error("persistent RPC failure");
+    },
+    async getOrdersByPair() { return []; }
+  };
+  const provider = {
+    async getBlockNumber() { return 10_000; }
+  };
+  const strategy = createWindmillStrategy();
+
+  await assert.doesNotReject(
+    () => strategy.getWorkItems({ now: 1000, provider, contract, logger })
+  );
+  assert.deepEqual(
+    queryFilterCalls.map(({ start, end }) => end - start + 1),
+    [2000, 1000, 500, 250, 125, 62, 31, 15, 7, 3, 1]
+  );
+  assert(queryFilterCalls.length <= 25);
+  assert(warnings.some((message) => message.includes("persistent RPC failure")));
+
+  const firstCycleQueries = queryFilterCalls.length;
+  await assert.doesNotReject(
+    () => strategy.getWorkItems({ now: 1000, provider, contract, logger })
+  );
+  assert.deepEqual(queryFilterCalls[firstCycleQueries], { start: 0, end: 1999 });
+  assert.deepEqual(
+    queryFilterCalls.slice(firstCycleQueries).map(({ start, end }) => end - start + 1),
+    [2000, 1000, 500, 250, 125, 62, 31, 15, 7, 3, 1]
+  );
+  assert.equal(queryFilterCalls.length, 22);
+});
+
+test("Windmill Strategy - restores the scan chunk after a transient outage", async (t) => {
+  const logger = {
+    warn() {},
+    info() {}
+  };
+  const originalDeployBlock = process.env.DEPLOY_BLOCK;
+  process.env.DEPLOY_BLOCK = "0";
+
+  t.afterEach(() => {
+    process.env.DEPLOY_BLOCK = originalDeployBlock;
+  });
+
+  const queryFilterCalls = [];
+  let shouldFail = true;
+  const contract = {
+    async paused() { return false; },
+    filters: {
+      OrderCreated() { return "OrderCreatedFilter"; }
+    },
+    async queryFilter(filter, start, end) {
+      queryFilterCalls.push({ start, end });
+      if (shouldFail) {
+        throw new Error("transient RPC outage");
+      }
+      return [];
+    },
+    async getOrdersByPair() { return []; }
+  };
+  const provider = {
+    async getBlockNumber() { return 5000; }
+  };
+  const strategy = createWindmillStrategy();
+
+  await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.deepEqual(
+    queryFilterCalls.map(({ start, end }) => end - start + 1),
+    [2000, 1000, 500, 250, 125, 62, 31, 15, 7, 3, 1]
+  );
+
+  const firstCycleQueries = queryFilterCalls.length;
+  shouldFail = false;
+  await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.deepEqual(queryFilterCalls.slice(firstCycleQueries), [
+    { start: 0, end: 1999 },
+    { start: 2000, end: 3999 },
+    { start: 4000, end: 5000 }
+  ]);
+});
+
 test("Windmill Strategy - executeWorkItem returns transaction without redundant tx.wait()", async () => {
   const strategy = createWindmillStrategy();
   const logger = createMockLogger();
