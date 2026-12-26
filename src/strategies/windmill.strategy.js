@@ -9,6 +9,10 @@ const WINDMILL_EXCHANGE_ABI = [
   "event OrderCreated(uint256 indexed orderId, address indexed maker, address indexed tokenIn, address tokenOut, uint256 amountIn, bool isBuy)"
 ];
 
+const MAX_LOG_SCAN_CHUNK = 2000;
+const MIN_LOG_SCAN_CHUNK = 1;
+const MAX_LOG_QUERIES_PER_CYCLE = 25;
+
 const pairsMap = new Map([
   ["0x5fbdb2315678afecb367f032d93f642f64180aa3-0xe7f1725e7734ce288f8367e1bb143e90bb3f0512", {
     token0: "0x5FbDB2315678afecb367f032d93F642f64180aa3",
@@ -196,6 +200,7 @@ async function monitorPendingMatch({
 export function createWindmillStrategy() {
   /** @type {number | null} */
   let lastScannedBlock = null;
+  let logScanChunk = MAX_LOG_SCAN_CHUNK;
   /** @type {Set<string>} */
   const pendingOrderIds = new Set();
   const abortController = new AbortController();
@@ -236,27 +241,48 @@ export function createWindmillStrategy() {
       }
 
       try {
-
         const currentBlock = await provider.getBlockNumber();
-        const startBlock = lastScannedBlock !== null ? lastScannedBlock + 1 : deployBlock;
+        let start = lastScannedBlock !== null ? lastScannedBlock + 1 : deployBlock;
+        let queries = 0;
+        let chunkBeforeFailures = null;
 
-        if (startBlock <= currentBlock) {
-          const maxChunk = 2000;
-          const toBlock = Math.min(currentBlock, startBlock + maxChunk);
-          const logs = await contract.queryFilter(contract.filters.OrderCreated(), startBlock, toBlock);
-          for (const log of logs) {
-            const { tokenIn, tokenOut } = log.args || {};
-            if (tokenIn && tokenOut) {
-              const key = getPairKey(tokenIn, tokenOut);
-              if (!pairsMap.has(key)) {
-                pairsMap.set(key, {
-                  token0: tokenIn.toLowerCase() < tokenOut.toLowerCase() ? tokenIn : tokenOut,
-                  token1: tokenIn.toLowerCase() < tokenOut.toLowerCase() ? tokenOut : tokenIn
-                });
+        while (start <= currentBlock && queries < MAX_LOG_QUERIES_PER_CYCLE) {
+          const to = Math.min(currentBlock, start + logScanChunk - 1);
+          queries++;
+
+          try {
+            const logs = await contract.queryFilter(contract.filters.OrderCreated(), start, to);
+            for (const log of logs) {
+              const { tokenIn, tokenOut } = log.args || {};
+              if (tokenIn && tokenOut) {
+                const key = getPairKey(tokenIn, tokenOut);
+                if (!pairsMap.has(key)) {
+                  pairsMap.set(key, {
+                    token0: tokenIn.toLowerCase() < tokenOut.toLowerCase() ? tokenIn : tokenOut,
+                    token1: tokenIn.toLowerCase() < tokenOut.toLowerCase() ? tokenOut : tokenIn
+                  });
+                }
               }
             }
+            lastScannedBlock = to;
+            start = to + 1;
+            chunkBeforeFailures = null;
+          } catch (err) {
+            chunkBeforeFailures ??= logScanChunk;
+            if (to - start + 1 > MIN_LOG_SCAN_CHUNK) {
+              logScanChunk = Math.max(
+                MIN_LOG_SCAN_CHUNK,
+                Math.floor((to - start + 1) / 2)
+              );
+              logger.debug?.(
+                `Event scan chunk reduced to ${logScanChunk} blocks: ${err?.message || err}`
+              );
+              continue;
+            }
+            logScanChunk = chunkBeforeFailures ?? logScanChunk;
+            logger.warn(`Event scanning warning: ${err?.message || err}`);
+            break;
           }
-          lastScannedBlock = toBlock;
         }
       } catch (err) {
         logger.warn(`Event scanning warning: ${err?.message || err}`);
