@@ -95,11 +95,16 @@ export function parseBoolean(value, fallback) {
  * @returns {number}
  */
 export function parseInteger(value, fallback, { min, max, variable }) {
-  if (value === undefined || value === null || value === "") {
+  if (value === undefined || value === null) {
     return fallback;
   }
 
-  const parsed = Number(value);
+  const normalized = typeof value === "string" ? value.trim() : value;
+  if (normalized === "") {
+    return fallback;
+  }
+
+  const parsed = Number(normalized);
   if (!Number.isInteger(parsed)) {
     throw new Error(`${variable} must be an integer. Received: ${value}`);
   }
@@ -124,15 +129,27 @@ export function parseInteger(value, fallback, { min, max, variable }) {
  * @returns {bigint | null}
  */
 function parseChainId(value) {
-  if (!value) {
+  if (value === undefined || value === null) {
     return null;
   }
 
+  const normalized = String(value).trim();
+  if (!normalized) {
+    return null;
+  }
+
+  let parsed;
   try {
-    return BigInt(value.trim());
+    parsed = BigInt(normalized);
   } catch {
     throw new Error(`EXPECTED_CHAIN_ID must be a valid integer: ${value}`);
   }
+
+  if (parsed <= 0n) {
+    throw new Error(`EXPECTED_CHAIN_ID must be a positive integer: ${value}`);
+  }
+
+  return parsed;
 }
 
 export function loadConfig({
