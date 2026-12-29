@@ -1,5 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createWindmillStrategy } from "../src/strategies/windmill.strategy.js";
 
 function createMockLogger() {
@@ -421,4 +424,92 @@ test("Windmill Strategy - fails the cycle when getPairSlotCount() cannot be read
     () => strategy.getWorkItems({ now: 1000, provider, contract, logger: createMockLogger() }),
     /rpc down/
   );
+});
+
+test("Windmill Strategy - persists and resumes the event scan checkpoint", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keeper-scan-"));
+  const stateFile = path.join(dir, "scan-state.json");
+  const previousDeployBlock = process.env.DEPLOY_BLOCK;
+  const previousStateFile = process.env.KEEPER_SCAN_STATE_FILE;
+  process.env.DEPLOY_BLOCK = "100";
+  process.env.KEEPER_SCAN_STATE_FILE = stateFile;
+  t.after(() => {
+    if (previousDeployBlock === undefined) delete process.env.DEPLOY_BLOCK;
+    else process.env.DEPLOY_BLOCK = previousDeployBlock;
+    if (previousStateFile === undefined) delete process.env.KEEPER_SCAN_STATE_FILE;
+    else process.env.KEEPER_SCAN_STATE_FILE = previousStateFile;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const calls = [];
+  const provider = {
+    async getNetwork() { return { chainId: 84532n }; },
+    async getBlockNumber() { return 500; }
+  };
+  const contract = {
+    target: "0x1111111111111111111111111111111111111111",
+    async paused() { return false; },
+    filters: { OrderCreated() { return "filter"; } },
+    async queryFilter(_filter, start, end) {
+      calls.push([start, end]);
+      return [];
+    },
+    async getPairSlotCount() { return 0; },
+    async getOrdersByPair() { return []; }
+  };
+  const logger = createMockLogger();
+
+  const first = createWindmillStrategy();
+  await first.getWorkItems({ now: 1000, provider, contract, logger });
+  first.stop();
+  assert.deepEqual(calls, [[100, 500]]);
+  assert.equal(JSON.parse(fs.readFileSync(stateFile, "utf8")).lastScannedBlock, 500);
+
+  // A fresh process reads the checkpoint and continues from 501.
+  provider.getBlockNumber = async () => 550;
+  const second = createWindmillStrategy();
+  await second.getWorkItems({ now: 1000, provider, contract, logger });
+  second.stop();
+  assert.deepEqual(calls, [[100, 500], [501, 550]]);
+
+  // A different contract ignores the saved checkpoint.
+  contract.target = "0x2222222222222222222222222222222222222222";
+  const third = createWindmillStrategy();
+  await third.getWorkItems({ now: 1000, provider, contract, logger });
+  third.stop();
+  assert.deepEqual(calls[2], [100, 550]);
+});
+
+test("Windmill Strategy - does not advance the checkpoint when the scan fails", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "keeper-scan-fail-"));
+  const stateFile = path.join(dir, "scan-state.json");
+  const previousDeployBlock = process.env.DEPLOY_BLOCK;
+  const previousStateFile = process.env.KEEPER_SCAN_STATE_FILE;
+  process.env.DEPLOY_BLOCK = "100";
+  process.env.KEEPER_SCAN_STATE_FILE = stateFile;
+  t.after(() => {
+    if (previousDeployBlock === undefined) delete process.env.DEPLOY_BLOCK;
+    else process.env.DEPLOY_BLOCK = previousDeployBlock;
+    if (previousStateFile === undefined) delete process.env.KEEPER_SCAN_STATE_FILE;
+    else process.env.KEEPER_SCAN_STATE_FILE = previousStateFile;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  const strategy = createWindmillStrategy();
+  const provider = {
+    async getNetwork() { return { chainId: 84532n }; },
+    async getBlockNumber() { return 500; }
+  };
+  const contract = {
+    target: "0x1111111111111111111111111111111111111111",
+    async paused() { return false; },
+    filters: { OrderCreated() { return "filter"; } },
+    async queryFilter() { throw new Error("rpc down"); },
+    async getPairSlotCount() { return 0; },
+    async getOrdersByPair() { return []; }
+  };
+
+  await strategy.getWorkItems({ now: 1000, provider, contract, logger: createMockLogger() });
+  strategy.stop();
+  assert.equal(fs.existsSync(stateFile), false);
 });

@@ -17,7 +17,7 @@
 ## ⚡ Features
 
 - **Windmill Dutch-Auction Matching**: Scans orders, updates prices dynamically according to linear slope decay formulas, and pairs matching buyer and seller orders.
-- **Dynamic Pair Discovery**: Automatically discovers active token pairs by scanning `OrderCreated` events starting from `DEPLOY_BLOCK`.
+- **Dynamic Pair Discovery**: Automatically discovers active token pairs by scanning `OrderCreated` events starting from `DEPLOY_BLOCK`, with an optional persisted scan checkpoint (`KEEPER_SCAN_STATE_FILE`) so restarts resume instead of rescanning from genesis.
 - **Automated PowerShell Runner (`run_keeper.ps1`)**: One-click setup script that verifies environment variables, installs missing dependencies, and starts the keeper loop.
 - **Execution & Safety Controls**: Built-in support for `DRY_RUN`, `MAX_ACTIONS_PER_CYCLE`, `EXPECTED_CHAIN_ID`, and gas/confirmation settings.
 - **Production Runtime**: Graceful lifecycle management (`SIGINT`/`SIGTERM`), error retry limits, health checks, and structured JSON logs.

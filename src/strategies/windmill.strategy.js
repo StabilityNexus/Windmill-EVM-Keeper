@@ -1,4 +1,5 @@
 import { ethers } from "ethers";
+import { loadScanState, saveScanState, scanStateFile } from "../scanState.js";
 
 const WINDMILL_EXCHANGE_ABI = [
   "function paused() view returns (bool)",
@@ -237,14 +238,36 @@ export function createWindmillStrategy() {
       }
 
       try {
+        const network =
+          typeof provider.getNetwork === "function"
+            ? await provider.getNetwork()
+            : undefined;
+        const chainId = String(
+          network?.chainId ?? process.env.EXPECTED_CHAIN_ID ?? "",
+        );
+        const contractAddress = String(
+          contract.target ?? process.env.CONTRACT_ADDRESS ?? "",
+        );
+        const scope = { chainId, contractAddress, deployBlock };
+        const statePath = scanStateFile();
+        const canPersist = contractAddress.length > 0 && chainId.length > 0;
+
+        if (lastScannedBlock === null && canPersist) {
+          lastScannedBlock = loadScanState(statePath, scope);
+        }
 
         const currentBlock = await provider.getBlockNumber();
-        const startBlock = lastScannedBlock !== null ? lastScannedBlock + 1 : deployBlock;
+        const startBlock =
+          lastScannedBlock !== null ? lastScannedBlock + 1 : deployBlock;
 
         if (startBlock <= currentBlock) {
           const maxChunk = 2000;
           const toBlock = Math.min(currentBlock, startBlock + maxChunk);
-          const logs = await contract.queryFilter(contract.filters.OrderCreated(), startBlock, toBlock);
+          const logs = await contract.queryFilter(
+            contract.filters.OrderCreated(),
+            startBlock,
+            toBlock,
+          );
           for (const log of logs) {
             const { tokenIn, tokenOut } = log.args || {};
             if (tokenIn && tokenOut) {
@@ -258,6 +281,13 @@ export function createWindmillStrategy() {
             }
           }
           lastScannedBlock = toBlock;
+          if (canPersist) {
+            try {
+              saveScanState(statePath, { ...scope, lastScannedBlock: toBlock });
+            } catch (err) {
+              logger.warn(`Could not persist scan checkpoint: ${err?.message || err}`);
+            }
+          }
         }
       } catch (err) {
         logger.warn(`Event scanning warning: ${err?.message || err}`);
