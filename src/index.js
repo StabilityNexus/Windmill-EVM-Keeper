@@ -1,4 +1,6 @@
 import "dotenv/config";
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 import { ethers } from "ethers";
 import { loadConfig } from "./config.js";
 import { KeeperRunner } from "./keeper-runner.js";
@@ -67,9 +69,56 @@ async function main() {
     getStatus: () => runner.getStatus(),
     logger
   });
-  const shutdown = (signal) => {
-    runner.stop(signal);
-    stopTelemetryServer(telemetryServer, logger);
+
+  await runWithCleanup({
+    runner,
+    telemetryServer,
+    provider,
+    logger
+  });
+}
+
+/**
+ * Runs the keeper lifecycle and guarantees resource cleanup on normal exit
+ * (such as `--once` mode), startup/cycle errors, and termination signals.
+ *
+ * @param {{
+ *   runner: { start: () => Promise<void>; stop: (reason?: string) => void };
+ *   telemetryServer: import("node:http").Server | null;
+ *   provider: { destroy?: () => void } | null;
+ *   logger: {
+ *     debug?: (message: string, meta?: unknown) => void;
+ *     info: (message: string, meta?: unknown) => void;
+ *     error: (message: string, meta?: unknown) => void;
+ *   };
+ *   signalTarget?: NodeJS.EventEmitter;
+ * }} params
+ */
+export async function runWithCleanup({
+  runner,
+  telemetryServer,
+  provider,
+  logger,
+  signalTarget = process
+}) {
+  let cleanedUp = false;
+  /** @param {string} reason */
+  const cleanup = (reason) => {
+    if (cleanedUp) {
+      return;
+    }
+    cleanedUp = true;
+
+    try {
+      runner.stop(reason);
+    } catch (err) {
+      logger.debug?.("Error stopping runner during shutdown", err);
+    }
+    try {
+      stopTelemetryServer(telemetryServer, logger);
+    } catch (err) {
+      logger.debug?.("Error stopping telemetry server during shutdown", err);
+    }
     if (typeof provider?.destroy === "function") {
       try {
         provider.destroy();
@@ -78,15 +127,30 @@ async function main() {
       }
     }
   };
-  process.once("SIGINT", () => shutdown("SIGINT"));
-  process.once("SIGTERM", () => shutdown("SIGTERM"));
 
-  await runner.start();
+  const onSigint = () => cleanup("SIGINT");
+  const onSigterm = () => cleanup("SIGTERM");
+  signalTarget.once("SIGINT", onSigint);
+  signalTarget.once("SIGTERM", onSigterm);
+
+  try {
+    await runner.start();
+  } finally {
+    signalTarget.off("SIGINT", onSigint);
+    signalTarget.off("SIGTERM", onSigterm);
+    cleanup("exit");
+  }
 }
 
-main().catch((error) => {
-  const message =
-    error?.shortMessage ?? error?.reason ?? error?.message ?? "unknown";
-  console.error(`[keeper] fatal -> ${message}`);
-  process.exit(1);
-});
+const isDirectExecution =
+  Boolean(process.argv[1]) &&
+  pathToFileURL(realpathSync(process.argv[1])).href === import.meta.url;
+
+if (isDirectExecution) {
+  main().catch((error) => {
+    const message =
+      error?.shortMessage ?? error?.reason ?? error?.message ?? "unknown";
+    console.error(`[keeper] fatal -> ${message}`);
+    process.exit(1);
+  });
+}
