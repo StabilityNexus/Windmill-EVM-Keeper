@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { loadConfig, parseBoolean } from "../src/config.js";
+import { loadConfig, parseBoolean, parseInteger } from "../src/config.js";
 
 test("parseBoolean handles true and false values", () => {
   assert.equal(parseBoolean("true", false), true);
@@ -112,4 +112,51 @@ test("loadConfig rejects unknown, mistyped, or malformed CLI arguments", () => {
         error.message.includes("Supported options:")
     );
   }
+});
+
+test("parseInteger treats whitespace-only strings as empty and uses fallback", () => {
+  assert.equal(
+    parseInteger("   ", 1, { min: 0, variable: "TX_CONFIRMATIONS" }),
+    1
+  );
+  assert.equal(
+    parseInteger("\t\n ", 15000, { min: 1000, variable: "KEEPER_INTERVAL_MS" }),
+    15000
+  );
+  assert.equal(
+    parseInteger(" 42 ", 1, { min: 0, variable: "TX_CONFIRMATIONS" }),
+    42
+  );
+});
+
+test("loadConfig handles whitespace-only and invalid EXPECTED_CHAIN_ID", () => {
+  const whitespaceEnv = loadConfig({
+    env: {
+      EXPECTED_CHAIN_ID: "   ",
+      TX_CONFIRMATIONS: "   ",
+      KEEPER_INTERVAL_MS: "   ",
+      MAX_ACTIONS_PER_CYCLE: "   ",
+      TELEMETRY_PORT: "   "
+    },
+    argv: []
+  });
+
+  assert.equal(whitespaceEnv.expectedChainId, null);
+  assert.equal(whitespaceEnv.txConfirmations, 1);
+  assert.equal(whitespaceEnv.intervalMs, 15000);
+  assert.equal(whitespaceEnv.maxActionsPerCycle, 25);
+  assert.equal(whitespaceEnv.telemetryPort, 0);
+
+  assert.throws(
+    () => loadConfig({ env: { EXPECTED_CHAIN_ID: "0" }, argv: [] }),
+    /EXPECTED_CHAIN_ID must be a positive integer/
+  );
+  assert.throws(
+    () => loadConfig({ env: { EXPECTED_CHAIN_ID: "-1" }, argv: [] }),
+    /EXPECTED_CHAIN_ID must be a positive integer/
+  );
+  assert.throws(
+    () => loadConfig({ env: { EXPECTED_CHAIN_ID: "abc" }, argv: [] }),
+    /EXPECTED_CHAIN_ID must be a valid integer/
+  );
 });
