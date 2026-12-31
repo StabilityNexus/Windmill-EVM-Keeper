@@ -998,3 +998,33 @@ test("Windmill Strategy - clears pending reservation when match tx reverts on-ch
   assert.equal(getOrderCalls.includes(601n), true, "Buy reservation should be cleared after on-chain revert receipt");
   assert.equal(getOrderCalls.includes(602n), true, "Sell reservation should be cleared after on-chain revert receipt");
 });
+
+test("Windmill Strategy - anchors matchOrders deadline to chain timestamp when chain time leads host clock", async (t) => {
+  const strategy = createWindmillStrategy();
+  t.after(() => strategy.stop());
+  const logger = createMockLogger();
+
+  const futureChainNow = Math.floor(Date.now() / 1000) + 3600;
+  let preflightDeadline;
+  let sendDeadline;
+
+  const contract = {
+    async matchOrders(_buyId, _sellId, deadline) {
+      sendDeadline = deadline;
+      return { hash: "0xdeadline123" };
+    }
+  };
+  contract.matchOrders.staticCall = async (_buyId, _sellId, deadline) => {
+    preflightDeadline = deadline;
+  };
+
+  await strategy.executeWorkItem({
+    item: { buy: { id: 1n }, sell: { id: 2n } },
+    now: futureChainNow,
+    contract,
+    logger
+  });
+
+  assert.equal(preflightDeadline, futureChainNow + 60);
+  assert.equal(sendDeadline, futureChainNow + 60);
+});

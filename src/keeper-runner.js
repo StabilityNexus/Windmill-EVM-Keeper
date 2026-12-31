@@ -227,8 +227,10 @@ export class KeeperRunner {
       }
 
       try {
+        const elapsedSeconds = Math.floor((Date.now() - cycleStartedAt) / 1000);
         const result = await this.strategy.executeWorkItem({
           item,
+          now: now + elapsedSeconds,
           provider: this.provider,
           signer: this.signer,
           contract: this.contract,

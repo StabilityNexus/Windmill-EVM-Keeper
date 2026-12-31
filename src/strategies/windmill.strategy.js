@@ -378,6 +378,7 @@ export function createWindmillStrategy() {
     /**
      * @param {{
      *   item: any;
+     *   now?: number;
      *   contract: any;
      *   logger: any;
      *   provider?: any;
@@ -387,13 +388,16 @@ export function createWindmillStrategy() {
      */
     async executeWorkItem({
       item,
+      now,
       contract,
       logger,
       provider,
       pollIntervalMs = 2000,
       maxAttempts = 10
     }) {
-      const deadline = Math.floor(Date.now() / 1000) + 60;
+      const localNow = Math.floor(Date.now() / 1000);
+      const baseTimestamp = Number.isFinite(now) ? Math.max(now, localNow) : localNow;
+      const deadline = baseTimestamp + 60;
       const buyIdStr = item.buy.id.toString();
       const sellIdStr = item.sell.id.toString();
       logger.info(`Executing match: buyId=${buyIdStr}, sellId=${sellIdStr}`);

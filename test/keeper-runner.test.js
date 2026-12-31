@@ -343,6 +343,44 @@ test("runCycle() aborts remaining queued work items when stop() is called mid-cy
   assert.equal(runner.getStatus().lastCycle.succeeded, 1);
 });
 
+test("runCycle() passes chain timestamp now to executeWorkItem()", async () => {
+  const chainTimestamp = 2_000_000_000;
+  let observedNow;
+
+  const runner = new KeeperRunner({
+    config: createBaseConfig(),
+    provider: {
+      async getNetwork() {
+        return { chainId: 1n };
+      },
+      async getBlock(tag) {
+        if (tag === "latest") {
+          return { timestamp: chainTimestamp };
+        }
+        return null;
+      }
+    },
+    signer: null,
+    contract: null,
+    strategy: {
+      name: "pass-now-test",
+      async getWorkItems() {
+        return [{ id: 1 }];
+      },
+      async executeWorkItem({ now }) {
+        observedNow = now;
+        return null;
+      }
+    },
+    logger: createLogger()
+  });
+
+  await runner.runCycle();
+
+  assert.equal(typeof observedNow, "number");
+  assert(observedNow >= chainTimestamp, "executeWorkItem must receive chain timestamp");
+});
+
 test("runCycle() skips work item execution if stop() is called during getWorkItems()", async () => {
   const executed = [];
   let runnerRef;
