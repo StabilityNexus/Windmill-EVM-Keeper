@@ -336,8 +336,12 @@ export function createWindmillStrategy() {
             }
           }
 
-          const buys = pricedOrders.filter(o => o.isBuy).sort((a, b) => (b.price > a.price ? 1 : -1));
-          const sells = pricedOrders.filter(o => !o.isBuy).sort((a, b) => (a.price > b.price ? 1 : -1));
+          const buys = pricedOrders
+            .filter(o => o.isBuy)
+            .sort((a, b) => (b.price > a.price ? 1 : b.price < a.price ? -1 : 0));
+          const sells = pricedOrders
+            .filter(o => !o.isBuy)
+            .sort((a, b) => (a.price > b.price ? 1 : a.price < b.price ? -1 : 0));
 
           if (buys.length > 0 || sells.length > 0) {
             logger.info(`Pair ${key}: ${buys.length} buys, ${sells.length} sells. Buys prices: [${buys.map(b => b.price.toString()).join(", ")}], Sells prices: [${sells.map(s => s.price.toString()).join(", ")}]`);
