@@ -998,3 +998,46 @@ test("Windmill Strategy - clears pending reservation when match tx reverts on-ch
   assert.equal(getOrderCalls.includes(601n), true, "Buy reservation should be cleared after on-chain revert receipt");
   assert.equal(getOrderCalls.includes(602n), true, "Sell reservation should be cleared after on-chain revert receipt");
 });
+
+test("Windmill Strategy - preserves order of equal-price buys and sells during sorting", async () => {
+  const strategy = createWindmillStrategy();
+  const logger = createMockLogger();
+
+  const tokenA = "0x5FbDB2315678afecb367f032d93f642f64180aa3";
+  const tokenB = "0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512";
+
+  const orders = new Map([
+    [1n, { id: 1n, maker: "0x0000000000000000000000000000000000000001", isBuy: true, active: true, tokenIn: tokenB, tokenOut: tokenA, expiry: 0n }],
+    [2n, { id: 2n, maker: "0x0000000000000000000000000000000000000002", isBuy: true, active: true, tokenIn: tokenB, tokenOut: tokenA, expiry: 0n }],
+    [3n, { id: 3n, maker: "0x0000000000000000000000000000000000000003", isBuy: false, active: true, tokenIn: tokenA, tokenOut: tokenB, expiry: 0n }],
+    [4n, { id: 4n, maker: "0x0000000000000000000000000000000000000004", isBuy: false, active: true, tokenIn: tokenA, tokenOut: tokenB, expiry: 0n }]
+  ]);
+
+  const contract = {
+    async paused() { return false; },
+    filters: { OrderCreated() { return "filter"; } },
+    async queryFilter() { return []; },
+    async getPairSlotCount() { return 500n; },
+    async getOrdersByPair(t0, t1) {
+      if (t0.toLowerCase() === tokenA.toLowerCase() && t1.toLowerCase() === tokenB.toLowerCase()) {
+        return [1n, 2n, 3n, 4n];
+      }
+      return [];
+    },
+    async getOrder(id) { return orders.get(id); },
+    async currentPrice() { return 100n; }
+  };
+  const provider = {
+    async getBlockNumber() { return 100; }
+  };
+
+  const matches = await strategy.getWorkItems({ now: 1000, provider, contract, logger });
+  assert.equal(matches.length, 2);
+  assert.deepEqual(
+    matches.map((m) => [m.buy.id, m.sell.id]),
+    [
+      [1n, 3n],
+      [2n, 4n]
+    ]
+  );
+});
