@@ -709,3 +709,108 @@ test("RecoverableNonceManager does not broadcast while nonce lookup remains unav
 
   assert.deepEqual(broadcastNonces, [initialNonce, initialNonce]);
 });
+
+test("runCycle does not count preflight-skipped items toward MAX_ACTIONS_PER_CYCLE", async () => {
+  const executed = [];
+  const strategy = {
+    name: "skipped-cap-test",
+    requiresSigner: false,
+    requiresContract: false,
+    abi: [],
+    async getWorkItems() {
+      return [{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }, { id: 5 }];
+    },
+    async executeWorkItem({ item }) {
+      executed.push(item.id);
+      if (item.id <= 2) {
+        return { skipped: true, reason: "ZeroAmount" };
+      }
+      return { hash: `0x${item.id}`, async wait() { return { status: 1 }; } };
+    },
+    describeWorkItem(item) {
+      return `id=${item.id}`;
+    }
+  };
+
+  const runner = new KeeperRunner({
+    config: createBaseConfig({ maxActionsPerCycle: 2 }),
+    provider: createProvider(),
+    signer: null,
+    contract: null,
+    strategy,
+    logger: createLogger()
+  });
+
+  await runner.runCycle();
+
+  assert.deepEqual(executed, [1, 2, 3, 4]);
+  assert.equal(runner.getStatus().lastCycle.succeeded, 2);
+  assert.equal(runner.getStatus().lastCycle.skipped, 2);
+});
+
+test("runCycle counts failed items toward MAX_ACTIONS_PER_CYCLE", async () => {
+  const executed = [];
+  const strategy = {
+    name: "failed-cap-test",
+    requiresSigner: false,
+    requiresContract: false,
+    abi: [],
+    async getWorkItems() {
+      return [{ id: 1 }, { id: 2 }, { id: 3 }];
+    },
+    async executeWorkItem({ item }) {
+      executed.push(item.id);
+      throw new Error("reverted");
+    },
+    describeWorkItem(item) {
+      return `id=${item.id}`;
+    }
+  };
+
+  const runner = new KeeperRunner({
+    config: createBaseConfig({ maxActionsPerCycle: 2 }),
+    provider: createProvider(),
+    signer: null,
+    contract: null,
+    strategy,
+    logger: createLogger()
+  });
+
+  await runner.runCycle();
+
+  assert.deepEqual(executed, [1, 2]);
+});
+
+test("runCycle still caps DRY_RUN items at MAX_ACTIONS_PER_CYCLE", async () => {
+  let executeCalls = 0;
+  const strategy = {
+    name: "dry-run-cap-test",
+    requiresSigner: false,
+    requiresContract: false,
+    abi: [],
+    async getWorkItems() {
+      return [{ id: 1 }, { id: 2 }, { id: 3 }];
+    },
+    async executeWorkItem() {
+      executeCalls += 1;
+    },
+    describeWorkItem(item) {
+      return `id=${item.id}`;
+    }
+  };
+
+  const runner = new KeeperRunner({
+    config: createBaseConfig({ dryRun: true, maxActionsPerCycle: 2 }),
+    provider: createProvider(),
+    signer: null,
+    contract: null,
+    strategy,
+    logger: createLogger()
+  });
+
+  await runner.runCycle();
+
+  assert.equal(executeCalls, 0);
+  assert.equal(runner.getStatus().lastCycle.skipped, 2);
+  assert.equal(runner.getStatus().lastCycle.failed, 0);
+});

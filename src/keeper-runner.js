@@ -196,28 +196,30 @@ export class KeeperRunner {
       return;
     }
 
-    const selectedItems = workItems.slice(0, this.config.maxActionsPerCycle);
-    if (selectedItems.length < workItems.length) {
-      this.logger.warn("Cycle capped by MAX_ACTIONS_PER_CYCLE", {
-        discovered: workItems.length,
-        selected: selectedItems.length
-      });
-    }
-
     let succeeded = 0;
     let failed = 0;
     let skipped = 0;
 
-    for (let index = 0; index < selectedItems.length; index += 1) {
+    for (let index = 0; index < workItems.length; index += 1) {
       if (this.stopped) {
         this.logger.warn("Stopping cycle early before remaining work items", {
           completed: index,
-          remaining: selectedItems.length - index
+          remaining: workItems.length - index
         });
         break;
       }
 
-      const item = selectedItems[index];
+      // Items the strategy skips send nothing, so they do not use up MAX_ACTIONS_PER_CYCLE.
+      const actions = this.config.dryRun ? skipped : succeeded + failed;
+      if (actions >= this.config.maxActionsPerCycle) {
+        this.logger.warn("Cycle capped by MAX_ACTIONS_PER_CYCLE", {
+          discovered: workItems.length,
+          selected: index
+        });
+        break;
+      }
+
+      const item = workItems[index];
       const itemLabel = describeItem(this.strategy, item, index);
 
       if (this.config.dryRun) {

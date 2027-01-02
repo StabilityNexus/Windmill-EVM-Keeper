@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { ethers } from "ethers";
 import { createWindmillStrategy } from "../src/strategies/windmill.strategy.js";
+
+// Large enough that fills at the small mock prices do not round to zero.
+const MOCK_AMOUNT = 10n ** 30n;
 
 function createMockLogger() {
   return {
@@ -225,6 +229,212 @@ test("Windmill Strategy - propagates non-revert preflight errors", async () => {
     (error) => error === networkError
   );
   assert.equal(matchOrdersCalled, false);
+});
+
+const RAY = 10n ** 27n;
+const PAIR_TOKEN0 = "0x5fbdb2315678afecb367f032d93f642f64180aa3";
+const PAIR_TOKEN1 = "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512";
+
+function createPairContract(rows) {
+  const orders = new Map();
+  const prices = new Map();
+  for (const [id, isBuy, remainingIn, price] of rows) {
+    orders.set(id, {
+      id,
+      maker: `0x${id.toString().padStart(40, "0")}`,
+      isBuy,
+      active: true,
+      expiry: 0n,
+      tokenIn: isBuy ? PAIR_TOKEN1 : PAIR_TOKEN0,
+      tokenOut: isBuy ? PAIR_TOKEN0 : PAIR_TOKEN1,
+      remainingIn
+    });
+    prices.set(id, price);
+  }
+  const failures = new Map();
+  const matchOrders = async () => ({ hash: "0xsent" });
+  matchOrders.staticCall = async (buyId, sellId) => {
+    const error = failures.get(`${buyId}:${sellId}`);
+    if (error) {
+      throw error;
+    }
+  };
+  return {
+    orders,
+    failures,
+    contract: {
+      async paused() { return false; },
+      filters: { OrderCreated() { return "filter"; } },
+      async queryFilter() { return []; },
+      async getPairSlotCount(t0) { return t0.toLowerCase() === PAIR_TOKEN0 ? BigInt(orders.size) : 0n; },
+      async getOrdersByPair(t0) { return t0.toLowerCase() === PAIR_TOKEN0 ? [...orders.keys()] : []; },
+      async getOrder(id) { return orders.get(id); },
+      async currentPrice(id) { return prices.get(id); },
+      matchOrders
+    }
+  };
+}
+
+const exchangeInterface = new ethers.Interface(createWindmillStrategy().abi);
+
+function createRevert(name) {
+  return exchangeInterface.makeError(ethers.id(`${name}()`).slice(0, 10), { to: ethers.ZeroAddress, data: "0x" });
+}
+
+const pairProvider = { async getBlockNumber() { return 100; } };
+
+async function matchIds(strategy, contract) {
+  const matches = await strategy.getWorkItems({ now: 1000, provider: pairProvider, contract, logger: createMockLogger() });
+  return { matches, ids: matches.map((m) => [m.buy.id, m.sell.id]) };
+}
+
+test("Windmill Strategy - skips pairs whose fill rounds to zero and matches the next orders", async () => {
+  const { contract } = createPairContract([
+    [1n, true, 1n, 1000n * RAY],
+    [2n, true, 100n * 10n ** 18n, RAY],
+    [3n, false, 1n, RAY / 10n],
+    [4n, false, 50n * 10n ** 18n, (RAY * 9n) / 10n]
+  ]);
+
+  const { ids } = await matchIds(createWindmillStrategy(), contract);
+
+  assert.deepEqual(ids, [[2n, 4n]]);
+
+  // The midpoint rounds down like the contract: RAY - 1 for 1 unit pays 0.
+  const oddSum = createPairContract([
+    [1n, true, 1n, RAY],
+    [2n, false, 1n, RAY - 1n]
+  ]);
+  assert.deepEqual((await matchIds(createWindmillStrategy(), oddSum.contract)).ids, []);
+});
+
+test("Windmill Strategy - keeps a small fill that still pays at least one unit", async () => {
+  const exact = createPairContract([
+    [1n, true, 1n, RAY],
+    [2n, false, 1n, RAY]
+  ]);
+  assert.deepEqual((await matchIds(createWindmillStrategy(), exact.contract)).ids, [[1n, 2n]]);
+
+  // 1 unit at the sell price of 0.5 rounds to zero, but the midpoint price of 1.25 pays 1.
+  const midpoint = createPairContract([
+    [1n, true, 100n * 10n ** 18n, 2n * RAY],
+    [2n, false, 1n, RAY / 2n]
+  ]);
+  assert.deepEqual((await matchIds(createWindmillStrategy(), midpoint.contract)).ids, [[1n, 2n]]);
+});
+
+test("Windmill Strategy - a pair that fails preflight is not chosen again, so the buy moves to its next sell", async () => {
+  const { contract, failures } = createPairContract([
+    [1n, true, 100n * 10n ** 18n, RAY],
+    [2n, false, 10n * 10n ** 18n, (RAY * 7n) / 10n],
+    [3n, false, 10n * 10n ** 18n, (RAY * 8n) / 10n],
+    [4n, false, 10n * 10n ** 18n, (RAY * 9n) / 10n]
+  ]);
+  failures.set("1:2", createRevert("TransferFailed"));
+  failures.set("1:3", createRevert("TransferFailed"));
+  const strategy = createWindmillStrategy();
+  const logger = createMockLogger();
+
+  let cycle = await matchIds(strategy, contract);
+  assert.deepEqual(cycle.ids, [[1n, 2n]]);
+  const result = await strategy.executeWorkItem({ item: cycle.matches[0], contract, logger });
+  assert.equal(result.skipped, true);
+  assert.equal(result.reason, "TransferFailed()");
+
+  cycle = await matchIds(strategy, contract);
+  assert.deepEqual(cycle.ids, [[1n, 3n]]);
+  await strategy.executeWorkItem({ item: cycle.matches[0], contract, logger });
+
+  cycle = await matchIds(strategy, contract);
+  assert.deepEqual(cycle.ids, [[1n, 4n]]);
+});
+
+test("Windmill Strategy - reports the decoded reason for string reverts and panics", async () => {
+  const { contract, failures } = createPairContract([
+    [1n, true, 100n * 10n ** 18n, RAY],
+    [2n, false, 10n * 10n ** 18n, (RAY * 8n) / 10n]
+  ]);
+  const strategy = createWindmillStrategy();
+  const tx = { to: ethers.ZeroAddress, data: "0x" };
+  const cases = [
+    [exchangeInterface.encodeErrorResult("Error", ["MathUtils: mulDiv overflow"]), "MathUtils: mulDiv overflow"],
+    ["0x4e487b71" + ethers.toBeHex(17, 32).slice(2), "Panic due to OVERFLOW(17)"]
+  ];
+  for (const [data, reason] of cases) {
+    failures.set("1:2", exchangeInterface.makeError(data, tx));
+    const result = await strategy.executeWorkItem({
+      item: { buy: { id: 1n, remainingIn: 1n }, sell: { id: 2n, remainingIn: 1n } },
+      contract,
+      logger: createMockLogger()
+    });
+    assert.equal(result.reason, reason);
+  }
+});
+
+test("Windmill Strategy - tries a failed pair again after an order changes or five minutes pass", async (t) => {
+  let clock = 0;
+  t.mock.method(Date, "now", () => clock);
+  const { contract, failures, orders } = createPairContract([
+    [1n, true, 100n * 10n ** 18n, RAY],
+    [2n, false, 10n * 10n ** 18n, (RAY * 8n) / 10n],
+    [3n, false, 10n * 10n ** 18n, (RAY * 9n) / 10n]
+  ]);
+  failures.set("1:2", createRevert("TransferFailed"));
+  const strategy = createWindmillStrategy();
+  const logger = createMockLogger();
+  const failFirstPair = async () => {
+    const cycle = await matchIds(strategy, contract);
+    assert.deepEqual(cycle.ids, [[1n, 2n]]);
+    await strategy.executeWorkItem({ item: cycle.matches[0], contract, logger });
+  };
+
+  await failFirstPair();
+  clock = 5 * 60 * 1000 - 1;
+  assert.deepEqual((await matchIds(strategy, contract)).ids, [[1n, 3n]]);
+  clock = 5 * 60 * 1000;
+  await failFirstPair();
+
+  orders.set(1n, { ...orders.get(1n), remainingIn: 60n * 10n ** 18n });
+  await failFirstPair();
+
+  orders.set(2n, { ...orders.get(2n), remainingIn: 5n * 10n ** 18n });
+  await failFirstPair();
+  assert.deepEqual((await matchIds(strategy, contract)).ids, [[1n, 3n]]);
+});
+
+test("Windmill Strategy - does not remember RPC failures or reverts that depend on prices or time", async () => {
+  const { contract, failures } = createPairContract([
+    [1n, true, 100n * 10n ** 18n, RAY],
+    [2n, false, 10n * 10n ** 18n, (RAY * 8n) / 10n],
+    [3n, false, 10n * 10n ** 18n, (RAY * 9n) / 10n]
+  ]);
+  const strategy = createWindmillStrategy();
+  const logger = createMockLogger();
+
+  for (const error of [
+    Object.assign(new Error("missing revert data"), { code: "CALL_EXCEPTION", data: null }),
+    createRevert("OrdersNotMatchable"),
+    createRevert("ZeroAmount"),
+    createRevert("ZeroSettlementPrice"),
+    createRevert("KeeperDeadlineExpired"),
+    createRevert("ExchangePaused"),
+    createRevert("InsufficientGasForPayout")
+  ]) {
+    failures.set("1:2", error);
+    const cycle = await matchIds(strategy, contract);
+    assert.deepEqual(cycle.ids, [[1n, 2n]]);
+    const result = await strategy.executeWorkItem({ item: cycle.matches[0], contract, logger });
+    assert.equal(result.skipped, true);
+  }
+  assert.deepEqual((await matchIds(strategy, contract)).ids, [[1n, 2n]]);
+});
+
+test("Windmill Strategy - ABI decodes the exchange's custom errors", () => {
+  const iface = new ethers.Interface(createWindmillStrategy().abi);
+  for (const name of ["ZeroAmount", "OrdersNotMatchable", "OrderInactive", "OrderNotFound", "TransferFailed", "KeeperDeadlineExpired", "InsufficientGasForPayout"]) {
+    const data = ethers.id(`${name}()`).slice(0, 10);
+    assert.equal(iface.parseError(data)?.name, name);
+  }
 });
 
 test("Windmill Strategy - tracks pending settlements and skips them in getWorkItems", async () => {
@@ -587,8 +797,8 @@ test("Windmill Strategy - discovers new pairs from OrderCreated events and match
       active: true,
       tokenIn: tokenB,
       tokenOut: tokenA,
-      amountIn: 1000n,
-      remainingIn: 1000n,
+      amountIn: MOCK_AMOUNT,
+      remainingIn: MOCK_AMOUNT,
       startPrice: 110n,
       slope: 0n,
       minPrice: 90n,
@@ -603,8 +813,8 @@ test("Windmill Strategy - discovers new pairs from OrderCreated events and match
       active: true,
       tokenIn: tokenA,
       tokenOut: tokenB,
-      amountIn: 1000n,
-      remainingIn: 1000n,
+      amountIn: MOCK_AMOUNT,
+      remainingIn: MOCK_AMOUNT,
       startPrice: 100n,
       slope: 0n,
       minPrice: 90n,
@@ -699,12 +909,12 @@ test("Windmill Strategy - sorts buys descending and sells ascending by price and
   const token1 = "0xe7f1725e7734ce288f8367e1bb143e90bb3f0512";
 
   const orders = new Map([
-    [1n, { id: 1n, maker: "0x1", isBuy: true, active: true, expiry: 0n, tokenIn: token1, tokenOut: token0 }],
-    [2n, { id: 2n, maker: "0x2", isBuy: true, active: true, expiry: 0n, tokenIn: token1, tokenOut: token0 }],
-    [3n, { id: 3n, maker: "0x3", isBuy: true, active: true, expiry: 0n, tokenIn: token1, tokenOut: token0 }],
-    [4n, { id: 4n, maker: "0x4", isBuy: false, active: true, expiry: 0n, tokenIn: token0, tokenOut: token1 }],
-    [5n, { id: 5n, maker: "0x5", isBuy: false, active: true, expiry: 0n, tokenIn: token0, tokenOut: token1 }],
-    [6n, { id: 6n, maker: "0x6", isBuy: false, active: true, expiry: 0n, tokenIn: token0, tokenOut: token1 }]
+    [1n, { id: 1n, maker: "0x1", isBuy: true, active: true, expiry: 0n, remainingIn: MOCK_AMOUNT, tokenIn: token1, tokenOut: token0 }],
+    [2n, { id: 2n, maker: "0x2", isBuy: true, active: true, expiry: 0n, remainingIn: MOCK_AMOUNT, tokenIn: token1, tokenOut: token0 }],
+    [3n, { id: 3n, maker: "0x3", isBuy: true, active: true, expiry: 0n, remainingIn: MOCK_AMOUNT, tokenIn: token1, tokenOut: token0 }],
+    [4n, { id: 4n, maker: "0x4", isBuy: false, active: true, expiry: 0n, remainingIn: MOCK_AMOUNT, tokenIn: token0, tokenOut: token1 }],
+    [5n, { id: 5n, maker: "0x5", isBuy: false, active: true, expiry: 0n, remainingIn: MOCK_AMOUNT, tokenIn: token0, tokenOut: token1 }],
+    [6n, { id: 6n, maker: "0x6", isBuy: false, active: true, expiry: 0n, remainingIn: MOCK_AMOUNT, tokenIn: token0, tokenOut: token1 }]
   ]);
 
   const prices = new Map([
@@ -890,12 +1100,12 @@ test("Windmill Strategy - handles RPC errors gracefully during scan, fetch, pric
         throw new Error("getOrder failed");
       }
       if (id === 2n) {
-        return { id: 2n, maker: "0x1", isBuy: true, active: true, expiry: 0n, tokenIn: token1B, tokenOut: token0B };
+        return { id: 2n, maker: "0x1", isBuy: true, active: true, expiry: 0n, remainingIn: MOCK_AMOUNT, tokenIn: token1B, tokenOut: token0B };
       }
       if (id === 3n) {
-        return { id: 3n, maker: "0x2", isBuy: true, active: true, expiry: 0n, tokenIn: token1B, tokenOut: token0B };
+        return { id: 3n, maker: "0x2", isBuy: true, active: true, expiry: 0n, remainingIn: MOCK_AMOUNT, tokenIn: token1B, tokenOut: token0B };
       }
-      return { id: 4n, maker: "0x3", isBuy: false, active: true, expiry: 0n, tokenIn: token0B, tokenOut: token1B };
+      return { id: 4n, maker: "0x3", isBuy: false, active: true, expiry: 0n, remainingIn: MOCK_AMOUNT, tokenIn: token0B, tokenOut: token1B };
     },
     async currentPrice(id) {
       if (id === 2n) {
