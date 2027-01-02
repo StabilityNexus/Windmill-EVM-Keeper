@@ -7,7 +7,20 @@ const WINDMILL_EXCHANGE_ABI = [
   "function getOrder(uint256 orderId) view returns (tuple(uint256 id, address maker, bool isBuy, bool active, address tokenIn, address tokenOut, uint256 amountIn, uint256 remainingIn, uint256 startPrice, int256 slope, uint256 minPrice, uint256 maxPrice, uint256 createdAt, uint256 expiry))",
   "function currentPrice(uint256 orderId, uint256 timestamp) view returns (uint256)",
   "function matchOrders(uint256 buyOrderId, uint256 sellOrderId, uint256 deadline)",
-  "event OrderCreated(uint256 indexed orderId, address indexed maker, address indexed tokenIn, address tokenOut, uint256 amountIn, bool isBuy)"
+  "event OrderCreated(uint256 indexed orderId, address indexed maker, address indexed tokenIn, address tokenOut, uint256 amountIn, bool isBuy)",
+  "error OrderInactive()",
+  "error OrderExpired()",
+  "error SelfMatch()",
+  "error OrdersNotMatchable()",
+  "error PairMismatch()",
+  "error ZeroSettlementPrice()",
+  "error ZeroAmount()",
+  "error ExchangePaused()",
+  "error EthTransferFailed()",
+  "error InsufficientGasForPayout()",
+  "error KeeperDeadlineExpired()",
+  "error OrderNotFound()",
+  "error TransferFailed()"
 ];
 
 const pairsMap = new Map([
@@ -194,12 +207,88 @@ async function monitorPendingMatch({
   }
 }
 
+const RAY = 10n ** 27n;
+
+// A pair that failed preflight is not tried again until an order changes or this time passes.
+const FAILED_PAIR_RETRY_MS = 5 * 60 * 1000;
+
+// These reverts depend on prices, time or exchange state, not only on the two orders,
+// so they are not remembered against the pair.
+const UNREMEMBERED_ERRORS = new Set([
+  "OrdersNotMatchable",
+  "ZeroAmount",
+  "ZeroSettlementPrice",
+  "ExchangePaused",
+  "KeeperDeadlineExpired",
+  "InsufficientGasForPayout"
+]);
+
+/**
+ * Mirrors the ZeroSettlementPrice and ZeroAmount checks in the exchange's _computeSettlement
+ * (Windmill-EVM-Contracts b94d2cb):
+ * the midpoint price, or the payment for the fill at that price, rounds down to zero.
+ *
+ * @param {{ price: bigint; remainingIn: bigint }} buy
+ * @param {{ price: bigint; remainingIn: bigint }} sell
+ * @returns {boolean}
+ */
+function fillRoundsToZero(buy, sell) {
+  const price = (buy.price + sell.price) / 2n;
+  const quantity =
+    buy.remainingIn * RAY >= sell.remainingIn * price
+      ? sell.remainingIn
+      : (buy.remainingIn * RAY) / price;
+  return (quantity * price) / RAY === 0n;
+}
+
+/**
+ * A contract revert carries return data. ethers also reports some RPC failures as CALL_EXCEPTION,
+ * but without data.
+ *
+ * @param {any} error
+ * @returns {boolean}
+ */
+function isPairRevert(error) {
+  return (
+    typeof error?.data === "string" &&
+    !UNREMEMBERED_ERRORS.has(error?.revert?.name)
+  );
+}
+
 export function createWindmillStrategy() {
   /** @type {number | null} */
   let lastScannedBlock = null;
   /** @type {Set<string>} */
   const pendingOrderIds = new Set();
+  /** @type {Map<string, { buyRemainingIn: bigint; sellRemainingIn: bigint; failedAt: number }>} */
+  const failedPairs = new Map();
   const abortController = new AbortController();
+
+  /**
+   * @param {any} buy
+   * @param {any} sell
+   */
+  function rememberFailedPair(buy, sell) {
+    failedPairs.set(`${buy.id}:${sell.id}`, {
+      buyRemainingIn: buy.remainingIn,
+      sellRemainingIn: sell.remainingIn,
+      failedAt: Date.now()
+    });
+  }
+
+  /**
+   * @param {any} buy
+   * @param {any} sell
+   * @returns {boolean}
+   */
+  function isKnownFailedPair(buy, sell) {
+    const entry = failedPairs.get(`${buy.id}:${sell.id}`);
+    return (
+      entry !== undefined &&
+      entry.buyRemainingIn === buy.remainingIn &&
+      entry.sellRemainingIn === sell.remainingIn
+    );
+  }
 
   return {
     name: "windmill",
@@ -221,6 +310,11 @@ export function createWindmillStrategy() {
      */
     async getWorkItems({ now, provider, contract, logger }) {
       const allMatches = [];
+      for (const [key, entry] of failedPairs) {
+        if (Date.now() - entry.failedAt >= FAILED_PAIR_RETRY_MS) {
+          failedPairs.delete(key);
+        }
+      }
       if (await contract.paused()) {
         logger.warn("Exchange is paused. Skipping cycle.");
         return [];
@@ -355,6 +449,10 @@ export function createWindmillStrategy() {
                 ) {
                   if (buy.maker.toLowerCase() === sell.maker.toLowerCase()) {
                     logger.info(`Skipping match for Buy #${buy.id.toString()} and Sell #${sell.id.toString()}: same maker address (SelfMatch prevented)`);
+                  } else if (fillRoundsToZero(buy, sell)) {
+                    logger.debug(`Skipping match for Buy #${buy.id.toString()} and Sell #${sell.id.toString()}: the fill rounds to zero`);
+                  } else if (isKnownFailedPair(buy, sell)) {
+                    logger.debug(`Skipping match for Buy #${buy.id.toString()} and Sell #${sell.id.toString()}: it failed preflight earlier`);
                   } else {
                     allMatches.push({ buy, sell });
                     matchedBuyIds.add(buy.id.toString());
@@ -404,8 +502,12 @@ export function createWindmillStrategy() {
           if (error?.code !== "CALL_EXCEPTION") {
             throw error;
           }
+          // ethers puts a decoded custom error such as ZeroAmount() in reason, not in shortMessage.
           const reason =
-            error?.shortMessage ?? error?.reason ?? error?.message ?? String(error);
+            error?.reason ?? error?.shortMessage ?? error?.message ?? String(error);
+          if (isPairRevert(error)) {
+            rememberFailedPair(item.buy, item.sell);
+          }
           logger.warn(
             `Match preflight failed: buyId=${buyIdStr}, sellId=${sellIdStr}: ${reason}`
           );
